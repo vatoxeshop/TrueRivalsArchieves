@@ -83,7 +83,7 @@ class VerifyView(discord.ui.View):
         super().__init__(timeout=None)
         self.verify.label = label
 
-    @discord.ui.button(label='VERIFY', style=discord.ButtonStyle.secondary, emoji='✓', custom_id='tr_archives:verify:v1')
+    @discord.ui.button(label='VERIFY', style=discord.ButtonStyle.secondary, custom_id='tr_archives:verify:v1')
     async def verify(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild or interaction.guild.id != GUILD_ID or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message('Verification is unavailable here.', ephemeral=True)
@@ -186,7 +186,7 @@ def validate_draft(d, verify):
 
 class PanelVerifyButton(discord.ui.Button):
     def __init__(self, d, disabled=False):
-        super().__init__(label=d['button'], style=STYLES[d['style']], emoji='✓',
+        super().__init__(label=d['button'], style=STYLES[d['style']],
                          custom_id='tr_archives:verify:v2', disabled=disabled)
 
     async def callback(self, interaction):
