@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import aiohttp
 import os
 import re
 from urllib.parse import urlsplit
@@ -108,6 +110,9 @@ class VerifyView(discord.ui.View):
 class ArchiveBot(commands.Bot):
     async def setup_hook(self):
         self.add_view(VerifyView())
+        persistent = discord.ui.LayoutView(timeout=None)
+        persistent.add_item(discord.ui.ActionRow(PanelVerifyButton(DEFAULTS)))
+        self.add_view(persistent)
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
         synced = await self.tree.sync(guild=guild)
@@ -145,22 +150,83 @@ async def on_member_join(member):
         log.exception('Could not assign locked role')
 
 
-@bot.tree.command(name='verify-panel', description='Publish a custom verification panel')
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
-@app_commands.check(staff_check)
-async def verify_panel(interaction: discord.Interaction, channel: discord.TextChannel,
-    title: str = 'Welcome to True Rivals Archives',
-    description: str = 'Preserving the history of True Rivals.\\n\\nVerify below to gain access to the archives.',
-    color: str = '#2B2D31', banner: str = '', thumbnail: str = '',
-    footer: str = 'TRUE RIVALS • EST. 2026', button: str = 'VERIFY'):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    roles_for(interaction.guild)
-    if not 1 <= len(button) <= 80:
-        raise ValueError('Button label must be 1–80 characters.')
-    embed = make_embed(title, description, color, banner, thumbnail, footer)
-    msg = await channel.send(embed=embed, view=VerifyView(button), allowed_mentions=NO_MENTIONS)
-    await interaction.followup.send(f'Verification panel published: {msg.jump_url}', ephemeral=True)
+# Components V2 panel builder. Drafts are private and never publish automatically.
+DEFAULTS = {
+    'title': 'The Legacy of True Rivals', 'description': 'Preserving the history, memories and legacy of True Rivals.',
+    'color': '', 'banner': '', 'thumbnail': '', 'footer': 'TRUE RIVALS • ARCHIVES',
+    'button': 'VERIFY', 'style': 'secondary', 'position': 'top', 'dividers': 'yes',
+    'name': 'TR Archives', 'avatar': '', 'link_label': '', 'link_url': '',
+}
+STYLES = {'secondary': discord.ButtonStyle.secondary, 'primary': discord.ButtonStyle.primary,
+          'success': discord.ButtonStyle.success, 'danger': discord.ButtonStyle.danger}
+
+
+def validate_draft(d, verify):
+    if not d['title'].strip() and not d['description'].strip():
+        raise ValueError('Enter a title or description.')
+    for field, limit in [('title', 256), ('description', 4000), ('footer', 1000),
+                         ('button', 80), ('name', 80), ('link_label', 80)]:
+        if len(d[field]) > limit:
+            raise ValueError(f'{field.title()} is too long (max {limit}).')
+    if d['color']:
+        colour(d['color'])
+    for field in ('banner', 'thumbnail', 'avatar', 'link_url'):
+        image_url(d[field])
+    if d['position'] not in ('top', 'bottom') or d['dividers'] not in ('yes', 'no'):
+        raise ValueError('Banner position must be top/bottom; dividers must be yes/no.')
+    if d['style'] not in STYLES or (verify and not d['button'].strip()):
+        raise ValueError('Button needs a label and style: secondary, primary, success or danger.')
+    if not verify and not d['name'].strip():
+        raise ValueError('Webhook name is required.')
+    if bool(d['link_label']) != bool(d['link_url']):
+        raise ValueError('Set both link label and link URL, or leave both empty.')
+    if len(d['title']) + len(d['description']) + len(d['footer']) > 3800:
+        raise ValueError('Keep the combined panel text under 3800 characters.')
+
+
+class PanelVerifyButton(discord.ui.Button):
+    def __init__(self, d, disabled=False):
+        super().__init__(label=d['button'], style=STYLES[d['style']], emoji='✓',
+                         custom_id='tr_archives:verify:v2', disabled=disabled)
+
+    async def callback(self, interaction):
+        # Reuse the existing, permission-checked verification handler.
+        await VerifyView().verify.callback(interaction)
+
+
+def panel_view(d, verify=False, preview=False):
+    validate_draft(d, verify)
+    view = discord.ui.LayoutView(timeout=None)
+    parts = []
+    if d['banner'] and d['position'] == 'top':
+        parts.append(discord.ui.MediaGallery(discord.MediaGalleryItem(d['banner'])))
+    text = []
+    if d['title'].strip():
+        text.append(discord.ui.TextDisplay('## ' + d['title'].strip()))
+    if d['description'].strip():
+        text.append(discord.ui.TextDisplay(d['description'].replace('\\n', '\n')))
+    if d['thumbnail']:
+        parts.append(discord.ui.Section(*text, accessory=discord.ui.Thumbnail(d['thumbnail'])))
+    else:
+        parts.extend(text)
+    if verify or d['link_url'] or d['footer']:
+        if d['dividers'] == 'yes':
+            parts.append(discord.ui.Separator())
+    buttons = []
+    if verify:
+        buttons.append(PanelVerifyButton(d, disabled=preview))
+    if d['link_url']:
+        buttons.append(discord.ui.Button(label=d['link_label'], url=d['link_url'], disabled=preview))
+    if buttons:
+        parts.append(discord.ui.ActionRow(*buttons))
+    if d['footer']:
+        parts.append(discord.ui.TextDisplay('-# ' + d['footer']))
+    if d['banner'] and d['position'] == 'bottom':
+        if d['dividers'] == 'yes':
+            parts.append(discord.ui.Separator())
+        parts.append(discord.ui.MediaGallery(discord.MediaGalleryItem(d['banner'])))
+    view.add_item(discord.ui.Container(*parts, accent_colour=colour(d['color']) if d['color'] else None))
+    return view
 
 
 async def publisher(channel, create=True):
@@ -170,46 +236,247 @@ async def publisher(channel, create=True):
             return hook
     if not create:
         raise ValueError('No TR publisher webhook exists in this channel.')
-    return await channel.create_webhook(name=HOOK_NAME, reason='TR Archives embed publisher')
+    return await channel.create_webhook(name=HOOK_NAME, reason='TR Archives panel publisher')
 
 
-@bot.tree.command(name='webhook', description='Publish a custom branded webhook embed')
+async def update_webhook_v2(hook, message_id, view):
+    # Explicit with_components avoids older discord.py webhook edit behaviour.
+    if not hook.token:
+        raise ValueError('Publisher webhook has no token.')
+    url = f'https://discord.com/api/v10/webhooks/{hook.id}/{hook.token}/messages/{message_id}'
+    payload = {'flags': 32768, 'components': view.to_components(), 'content': None,
+               'embeds': [], 'attachments': [], 'allowed_mentions': {'parse': []}}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        for attempt in range(2):
+            async with session.patch(url, params={'with_components': 'true'}, json=payload) as resp:
+                if resp.status == 429 and attempt == 0:
+                    wait = float((await resp.json()).get('retry_after', 1))
+                    if wait <= 5:
+                        await asyncio.sleep(wait)
+                        continue
+                if resp.status >= 400:
+                    raise ValueError(f'Discord rejected the webhook update (HTTP {resp.status}).')
+                return
+
+
+TEXT_FIELDS = [('title', 'Title', 256, False), ('description', 'Description (Markdown)', 3800, True),
+               ('footer', 'Footer', 1000, False)]
+APPEARANCE_FIELDS = [('color', 'HEX accent (blank = none)', 7, False), ('banner', 'Banner HTTPS URL', 2048, False),
+                     ('thumbnail', 'Thumbnail HTTPS URL', 2048, False), ('position', 'Banner position: top / bottom', 6, False),
+                     ('dividers', 'Dividers: yes / no', 3, False)]
+VERIFY_FIELDS = [('button', 'Verify button label', 80, False), ('style', 'Style: secondary / primary / success / danger', 9, False),
+                 ('link_label', 'Optional link button label', 80, False), ('link_url', 'Optional link HTTPS URL', 2048, False)]
+WEBHOOK_FIELDS = [('name', 'Webhook username', 80, False), ('avatar', 'Avatar HTTPS URL', 2048, False),
+                  ('link_label', 'Optional link button label', 80, False), ('link_url', 'Optional link HTTPS URL', 2048, False)]
+
+
+class EditDraftModal(discord.ui.Modal):
+    def __init__(self, editor, fields, title):
+        super().__init__(title=title, timeout=300)
+        self.editor = editor
+        self.inputs = {}
+        for key, label, limit, paragraph in fields:
+            item = discord.ui.TextInput(label=label, default=editor.data[key], required=False,
+                max_length=limit, style=discord.TextStyle.paragraph if paragraph else discord.TextStyle.short)
+            self.inputs[key] = item
+            self.add_item(item)
+
+    async def on_submit(self, interaction):
+        e = self.editor
+        if not await e.authorized(interaction):
+            return
+        if e.state['closed'] or e.state['busy']:
+            await interaction.response.send_message('This draft is closed or publishing.', ephemeral=True)
+            return
+        candidate = dict(e.data)
+        candidate.update({key: str(item.value) for key, item in self.inputs.items()})
+        for key in ('color', 'position', 'dividers', 'style'):
+            candidate[key] = candidate[key].strip().lower()
+        for key in ('banner', 'thumbnail', 'avatar', 'link_url', 'link_label'):
+            candidate[key] = candidate[key].strip()
+        try:
+            validate_draft(candidate, e.verify)
+            # Build first so invalid input cannot replace a working draft.
+            refreshed = DraftEditor(e.owner, e.channel, candidate, e.verify, e.message_id, e.state)
+            await interaction.response.edit_message(view=refreshed, allowed_mentions=NO_MENTIONS)
+        except (ValueError, discord.HTTPException) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else 'Discord rejected that layout. Your old draft is unchanged.'
+            await interaction.response.send_message(message, ephemeral=True)
+            return
+        e.stop()
+
+
+class DraftEditor(discord.ui.LayoutView):
+    def __init__(self, owner, channel, data, verify=False, message_id=None, state=None):
+        super().__init__(timeout=600)
+        self.owner, self.channel, self.data, self.verify, self.message_id = owner, channel, data, verify, message_id
+        self.state = state if state is not None else {'closed': False, 'busy': False}
+        # Reparent a newly built public container into the private preview.
+        public = panel_view(data, verify, preview=True)
+        container = public.children[0]
+        public.remove_item(container)
+        self.add_item(container)
+        sender = 'Bot account' if verify else f"Webhook: {data['name']}"
+        self.add_item(discord.ui.TextDisplay(f'-# PRIVATE PREVIEW • {channel.mention} • {sender}\n-# Nothing is sent until you press Publish. Webhook avatar/name are applied on publication.'))
+        controls = discord.ui.ActionRow()
+        for label, style, callback in [
+            ('Publish' if not message_id else 'Save changes', discord.ButtonStyle.success, self.publish),
+            ('Edit text', discord.ButtonStyle.secondary, self.edit_text),
+            ('Appearance', discord.ButtonStyle.secondary, self.edit_appearance),
+            ('Buttons' if verify else 'Sender / link', discord.ButtonStyle.secondary, self.edit_extra),
+            ('Cancel', discord.ButtonStyle.danger, self.cancel),
+        ]:
+            button = discord.ui.Button(label=label, style=style)
+            button.callback = callback
+            controls.add_item(button)
+        self.add_item(controls)
+
+    async def authorized(self, interaction):
+        if interaction.user.id != self.owner or not interaction.guild or interaction.guild.id != GUILD_ID or not interaction.permissions.manage_guild:
+            await interaction.response.send_message('This editor is restricted to its creator with Manage Server.', ephemeral=True)
+            return False
+        return True
+
+    async def interaction_check(self, interaction):
+        if not await self.authorized(interaction):
+            return False
+        if self.state['closed'] or self.state['busy']:
+            await interaction.response.send_message('This draft is closed or publishing.', ephemeral=True)
+            return False
+        return True
+
+    async def edit_text(self, interaction):
+        await interaction.response.send_modal(EditDraftModal(self, TEXT_FIELDS, 'Edit panel text'))
+
+    async def edit_appearance(self, interaction):
+        await interaction.response.send_modal(EditDraftModal(self, APPEARANCE_FIELDS, 'Edit appearance'))
+
+    async def edit_extra(self, interaction):
+        fields = VERIFY_FIELDS if self.verify else WEBHOOK_FIELDS
+        if self.message_id and not self.verify:
+            fields = WEBHOOK_FIELDS[2:]  # Discord cannot change sender on an existing webhook message.
+        await interaction.response.send_modal(EditDraftModal(self, fields, 'Edit buttons and sender'))
+
+    async def cancel(self, interaction):
+        self.state['closed'] = True
+        await interaction.response.edit_message(view=notice('Draft cancelled. Nothing was published.'))
+        self.stop()
+
+    async def publish(self, interaction):
+        self.state['busy'] = True
+        await interaction.response.defer(thinking=False)
+        try:
+            view = panel_view(self.data, self.verify)
+            if self.verify:
+                roles_for(interaction.guild)
+                msg = await self.channel.send(view=view, allowed_mentions=NO_MENTIONS)
+                url = msg.jump_url
+            else:
+                hook = await publisher(self.channel, create=not bool(self.message_id))
+                if self.message_id:
+                    await update_webhook_v2(hook, self.message_id, view)
+                    url = f'https://discord.com/channels/{GUILD_ID}/{self.channel.id}/{self.message_id}'
+                else:
+                    kwargs = {'username': self.data['name'], 'view': view, 'wait': True, 'allowed_mentions': NO_MENTIONS}
+                    if self.data['avatar']:
+                        kwargs['avatar_url'] = self.data['avatar']
+                    msg = await hook.send(**kwargs)
+                    url = msg.jump_url
+        except Exception as exc:
+            self.state['busy'] = False
+            # Never log webhook URLs/tokens from HTTP client exceptions.
+            message = str(exc) if isinstance(exc, ValueError) else 'Publication failed. Check bot permissions and image URLs, then retry.'
+            log.warning('Panel publication failed: %s', type(exc).__name__)
+            await interaction.followup.send(message, ephemeral=True)
+            return
+        self.state['closed'] = True
+        self.state['busy'] = False
+        self.stop()
+        await interaction.edit_original_response(view=notice(f'Panel {"updated" if self.message_id else "published"}: [Open message]({url})'))
+
+
+def notice(text):
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay(text))
+    return view
+
+
+@bot.tree.command(name='verify-panel', description='Open a private verification panel builder')
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.check(staff_check)
-async def webhook(interaction: discord.Interaction, channel: discord.TextChannel, title: str, description: str,
-    color: str = '#2B2D31', banner: str = '', thumbnail: str = '', footer: str = 'TRUE RIVALS • ARCHIVES',
-    name: str = 'TR Archives', avatar: str = '', preview: bool = False):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    embed = make_embed(title, description, color, banner, thumbnail, footer)
-    image_url(avatar)
-    if not 1 <= len(name) <= 80:
-        raise ValueError('Webhook name must be 1–80 characters.')
-    if preview:
-        await interaction.followup.send('Private preview (sender appearance is applied when published):', embed=embed, ephemeral=True)
-        return
-    hook = await publisher(channel)
-    kwargs = {'username': name, 'embed': embed, 'allowed_mentions': NO_MENTIONS, 'wait': True}
-    if avatar:
-        kwargs['avatar_url'] = avatar
-    msg = await hook.send(**kwargs)
-    await interaction.followup.send(f'Published: {msg.jump_url}\nMessage ID: `{msg.id}`', ephemeral=True)
+async def verify_panel(interaction: discord.Interaction, channel: discord.TextChannel):
+    roles_for(interaction.guild)
+    d = dict(DEFAULTS, title='Welcome to True Rivals Archives',
+             description='Preserving the history, achievements and memories of True Rivals.\n\n**Verify below to access the archives.**',
+             footer='TRUE RIVALS • EST. 2026')
+    await interaction.response.send_message(view=DraftEditor(interaction.user.id, channel, d, True),
+                                            ephemeral=True, allowed_mentions=NO_MENTIONS)
 
 
-@bot.tree.command(name='webhook-edit', description='Replace an embed previously published by the TR webhook')
+@bot.tree.command(name='webhook', description='Open a private Components V2 webhook builder')
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.check(staff_check)
-async def webhook_edit(interaction: discord.Interaction, channel: discord.TextChannel, message_id: str,
-    title: str, description: str, color: str = '#2B2D31', banner: str = '', thumbnail: str = '',
-    footer: str = 'TRUE RIVALS • ARCHIVES'):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+async def webhook(interaction: discord.Interaction, channel: discord.TextChannel):
+    await interaction.response.send_message(view=DraftEditor(interaction.user.id, channel, dict(DEFAULTS)),
+                                            ephemeral=True, allowed_mentions=NO_MENTIONS)
+
+
+def read_existing_panel(msg):
+    d = dict(DEFAULTS, title='', description='', footer='', name=msg.author.name)
+    if msg.embeds:
+        e = msg.embeds[0]
+        d.update(title=e.title or '', description=e.description or '', footer=e.footer.text or '',
+                 banner=e.image.url or '', thumbnail=e.thumbnail.url or '',
+                 color=f'#{e.colour.value:06x}' if e.colour else '')
+        return d
+    texts = []
+    def walk(items):
+        for item in items:
+            if isinstance(item, discord.ui.Container):
+                if item.accent_colour is not None:
+                    d['color'] = f'#{item.accent_colour.value:06x}'
+                walk(item.children)
+            elif isinstance(item, discord.ui.Section):
+                if isinstance(item.accessory, discord.ui.Thumbnail):
+                    d['thumbnail'] = item.accessory.media.url
+                walk(item.children)
+            elif isinstance(item, discord.ui.TextDisplay):
+                if item.content.startswith('## ') and not d['title']:
+                    d['title'] = item.content[3:]
+                elif item.content.startswith('-# '):
+                    d['footer'] = item.content[3:]
+                else:
+                    texts.append(item.content)
+            elif isinstance(item, discord.ui.MediaGallery) and item.items:
+                d['banner'] = item.items[0].media.url
+                d['position'] = 'bottom' if d['title'] or texts else 'top'
+            elif isinstance(item, discord.ui.ActionRow):
+                walk(item.children)
+            elif isinstance(item, discord.ui.Button) and item.url:
+                d['link_label'], d['link_url'] = item.label or 'Open', item.url
+            elif isinstance(item, discord.ui.Separator):
+                d['dividers'] = 'yes'
+    d['dividers'] = 'no'
+    walk(discord.ui.LayoutView.from_message(msg).children)
+    d['description'] = '\n'.join(texts)
+    return d
+
+
+@bot.tree.command(name='webhook-edit', description='Preview and edit an existing TR webhook panel')
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.check(staff_check)
+async def webhook_edit(interaction: discord.Interaction, channel: discord.TextChannel, message_id: str):
     if not message_id.isdecimal() or not 0 < int(message_id) < 2**64:
         raise ValueError('Provide a valid numeric Discord message ID.')
-    embed = make_embed(title, description, color, banner, thumbnail, footer)
+    await interaction.response.defer(ephemeral=True, thinking=True)
     hook = await publisher(channel, create=False)
-    msg = await hook.edit_message(int(message_id), embed=embed, allowed_mentions=NO_MENTIONS)
-    await interaction.followup.send(f'Updated: {msg.jump_url}', ephemeral=True)
+    msg = await hook.fetch_message(int(message_id))
+    d = read_existing_panel(msg)
+    await interaction.edit_original_response(view=DraftEditor(interaction.user.id, channel, d, False, int(message_id)),
+                                             allowed_mentions=NO_MENTIONS)
 
 
 @bot.tree.error
